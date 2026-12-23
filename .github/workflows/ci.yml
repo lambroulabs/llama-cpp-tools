@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: Build and test (${{ matrix.compiler }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - compiler: GCC
+            cxx: g++
+          - compiler: Clang
+            cxx: clang++
+    env:
+      CXX: ${{ matrix.cxx }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang cmake nlohmann-json3-dev pkg-config
+      - name: Configure
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTS=ON -DLCT_FETCH_TEST_DEPS=ON \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/lct-install"
+      - name: Build
+        run: cmake --build build --parallel 2
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --no-tests=error
+      - name: Verify the installed CMake package and pkg-config metadata
+        run: |
+          cmake --install build
+          cmake -S tests/install_consumer -B build/consumer \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/lct-install"
+          cmake --build build/consumer --parallel 2
+          ctest --test-dir build/consumer --output-on-failure --no-tests=error
+          export PKG_CONFIG_PATH="$(find "$RUNNER_TEMP/lct-install" -name llama-cpp-tools.pc -printf '%h')"
+          test "$(pkg-config --modversion llama-cpp-tools)" = \
+            "$(sed -n 's/^project(llama-cpp-tools VERSION \([^ ]*\).*/\1/p' CMakeLists.txt)"
+          "$CXX" -std=c++17 tests/install_consumer/main.cpp \
+            $(pkg-config --cflags --libs llama-cpp-tools) -o build/pkg-config-consumer
+          LD_LIBRARY_PATH="$(pkg-config --variable=libdir llama-cpp-tools)" build/pkg-config-consumer

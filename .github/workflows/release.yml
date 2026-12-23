@@ -1,159 +1,55 @@
-name: Build and Release Packages
+name: Release
 
 on:
   push:
-    tags:
-      - "v*.*.*"
-  workflow_dispatch:
+    tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-ubuntu:
-    runs-on: ubuntu-latest
+  validate-tag:
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install deps
+        with:
+          fetch-depth: 0
+      - name: Validate tag and release commit
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          test "$(git cat-file -t "refs/tags/$GITHUB_REF_NAME")" = tag
+          git fetch origin main
+          git merge-base --is-ancestor HEAD origin/main
+      - name: Validate project version
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build \
-            debhelper devscripts dpkg-dev \
-            nlohmann-json3-dev lcov curl libcurl4-openssl-dev catch2
+          sudo apt-get install -y cmake nlohmann-json3-dev
+          cmake -S . -B build -DBUILD_TESTS=OFF -DLCT_RELEASE_TAG="$GITHUB_REF_NAME"
 
-      - name: Build with CMake + CPack (with coverage)
-        run: |
-          mkdir build && cd build
-          cmake .. -DCMAKE_BUILD_TYPE=Debug \
-                   -DBUILD_EXAMPLES=OFF \
-                   -DCMAKE_CXX_FLAGS="--coverage -O0 -g"
-          cmake --build . -- -j$(nproc)
+  test:
+    needs: validate-tag
+    uses: ./.github/workflows/ci.yml
 
-      - name: Run tests (Ubuntu)
-        run: |
-          cd build
-          ctest --output-on-failure || true
-
-      - name: Generate coverage report (Ubuntu)
-        run: |
-          cd build
-          lcov --capture --directory . --output-file coverage.info --ignore-errors source,negative
-          lcov --remove coverage.info '/usr/*' 'tests/*' --output-file coverage.info --ignore-errors source,negative
-          genhtml coverage.info --output-directory coverage-html
-
-      - name: Upload Ubuntu coverage
-        uses: actions/upload-artifact@v4
-        with:
-          name: coverage-ubuntu
-          path: build/coverage-html
-
-      - name: Package with CPack and Debian policy
-        run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build -- -j$(nproc)
-          (cd build && cpack -G DEB && cpack -G TGZ)
-          ln -s packaging/debian debian
-          dpkg-buildpackage -us -uc -b
-          mkdir -p deb-out
-          mv ../*.deb deb-out/
-
-      - name: Upload Debian artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: debian-packages
-          path: ${{ github.workspace }}/deb-out/*.deb
-
-
-  build-arch:
-    runs-on: ubuntu-latest
-    container: archlinux:latest
+  publish:
+    needs: [validate-tag, test]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install deps
-        run: pacman -Syu --noconfirm base-devel git cmake nlohmann-json lcov curl gcc catch2
-
-      - name: Compute SHA256 of release tarball
+      - name: Create source archive and checksum
         run: |
-          TAG_NAME=${GITHUB_REF_NAME}
-          TAR_NAME="llama-cpp-tools-${TAG_NAME}.tar.gz"
-          curl -L -o "$TAR_NAME" \
-            "https://github.com/${{ github.repository }}/archive/refs/tags/${TAG_NAME}.tar.gz"
-          SHA=$(sha256sum "$TAR_NAME" | awk '{print $1}')
-          sed -i "s/sha256sums=('SKIP')/sha256sums=('${SHA}')/" packaging/arch/PKGBUILD
-
-      - name: Build Arch package (with coverage)
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          name="llama-cpp-tools-$version"
+          git archive --format=tar --prefix="$name/" HEAD | gzip -n > "$name.tar.gz"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir build && cd build
-          cmake .. -DCMAKE_BUILD_TYPE=Debug \
-                   -DCMAKE_CXX_FLAGS="--coverage -O0 -g"
-          cmake --build . -- -j$(nproc)
-          ctest --output-on-failure || true
-          lcov --capture --directory . --output-file coverage.info --ignore-errors source,negative
-          lcov --remove coverage.info '/usr/*' 'tests/*' --output-file coverage.info --ignore-errors source,negative
-          genhtml coverage.info --output-directory coverage-html
-          cd ..
-          mkdir -p coverage-html/arch
-          cp -r build/coverage-html/* coverage-html/arch/
-          useradd -m builder
-          chown -R builder:builder .
-          cd packaging/arch
-          su builder -c "makepkg --noconfirm --clean --syncdeps"
-
-      - name: Upload Arch coverage
-        uses: actions/upload-artifact@v4
-        with:
-          name: coverage-arch
-          path: coverage-html/arch
-
-      - name: Upload Arch package
-        uses: actions/upload-artifact@v4
-        with:
-          name: arch-packages
-          path: packaging/arch/*.pkg.tar.zst
-
-  upload-coverage:
-    runs-on: ubuntu-latest
-    needs: [build-ubuntu, build-arch]
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-
-      - name: Merge coverage
-        run: |
-          mkdir -p merged-coverage
-          cp -r artifacts/coverage-ubuntu/* merged-coverage/ || true
-          cp -r artifacts/coverage-arch/* merged-coverage/ || true
-
-      - name: Upload merged coverage
-        uses: actions/upload-artifact@v4
-        with:
-          name: coverage-html
-          path: merged-coverage
-
-  release:
-    runs-on: ubuntu-latest
-    needs: [build-ubuntu, build-arch]
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-
-      - name: Collect Debian packages
-        run: |
-          mkdir -p artifacts/debian-packages
-          find artifacts -name '*.deb' -exec mv {} artifacts/debian-packages/ \;
-
-      - name: Collect Arch packages
-        run: |
-          mkdir -p artifacts/arch-packages
-          find artifacts -name '*.pkg.tar.zst' -exec mv {} artifacts/arch-packages/ \;
-
-      - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@v1
-        with:
-          files: |
-            artifacts/arch-packages/*.pkg.tar.zst
-            artifacts/debian-packages/*.deb
+          version="${GITHUB_REF_NAME#v}"
+          name="llama-cpp-tools-$version"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            "$name.tar.gz" "$name.tar.gz.sha256"
