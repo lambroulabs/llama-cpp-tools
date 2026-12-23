@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.15)
+project(lct_install_consumer LANGUAGES CXX)
+find_package(llama-cpp-tools CONFIG REQUIRED)
+add_executable(consumer main.cpp)
+target_link_libraries(consumer PRIVATE llama_cpp_tools::llama_cpp_tools)
+enable_testing()
+add_test(NAME install_consumer COMMAND consumer)
