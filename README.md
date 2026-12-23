@@ -2,9 +2,18 @@
 
 # llama-cpp-tools
 
-A small C++17 library for registering tools (functions) and exposing their JSON schemas to LLMs, including llama.cpp and OpenAI-compatible servers. It supports direct invocation, response parsing, concurrent execution and streaming complete JSON responses.
+A small C++17 library for registering tools (functions) and exposing their JSON schemas to LLMs, including llama.cpp and OpenAI-compatible servers.
 
-## Build
+## Install
+
+```sh
+yay -S llama-cpp-tools
+```
+
+`.deb` files can be found on the `Releases` page.
+
+
+#### Build from Source
 
 Requires CMake 3.15+, a C++17 compiler and nlohmann/json 3.11+. Tests require Catch2 3 (installed locally, or opt in to fetching the pinned test dependency).
 
