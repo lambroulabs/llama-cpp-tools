@@ -4,10 +4,9 @@
 #include <map>
 #include <string>
 #include <stdexcept>
-#include <nlohmann/json.hpp>
+#include "parameters.h"
 
 namespace lct {
-using json = nlohmann::json;
 using ToolHandler = std::function<json(const json&)>;
 
 struct ToolSpec {
@@ -15,6 +14,36 @@ struct ToolSpec {
     std::string description;
     json parameters;
     ToolHandler handler;
+
+    // Names are in callable-parameter order, not JSON object/key order.
+    // Explicit parameters override the generated schema when provided.
+    template<class F>
+    ToolSpec& bind(std::initializer_list<std::string> names, F&& fn) {
+        using Callable = std::decay_t<F>;
+        using Args = typename detail::callable_traits<Callable>::arguments;
+        constexpr auto count = std::tuple_size_v<Args>;
+        constexpr auto indices = std::make_index_sequence<count>{};
+        if (names.size() != count) {
+            throw std::invalid_argument("Tool handler argument count does not match parameter names");
+        }
+        std::set<std::string> unique;
+        for (const auto& name : names) {
+            if (name.empty() || !unique.insert(name).second) {
+                throw std::invalid_argument("Tool parameter names must be non-empty and unique");
+            }
+        }
+
+        std::vector<std::string> keys(names);
+        auto schema = parameters.is_null() ? detail::infer_schema<Args>(keys, indices) : parameters;
+        ToolHandler wrapped = [callable = std::forward<F>(fn), keys = std::move(keys)]
+                              (const json& args) mutable -> json {
+            return detail::invoke_typed<Args>(callable, args, keys,
+                                             std::make_index_sequence<count>{});
+        };
+        parameters = std::move(schema);
+        handler = std::move(wrapped);
+        return *this;
+    }
 };
 
 class ToolRegistry {
@@ -49,7 +78,7 @@ public:
     json handle_tool_call_response(const json& api_response) const;
 
     void register_tool_spec(const ToolSpec& spec) {
-        json schema = { {"name", spec.name}, {"description", spec.description}, {"parameters", spec.parameters} };
+        json schema = { {"name", spec.name}, {"description", spec.description}, {"parameters", detail::normalize_parameters(spec.parameters)} };
         register_tool(spec.name, spec.handler, schema);
     }
 

@@ -1,4 +1,3 @@
-#define CATCH_CONFIG_MAIN
 #include <catch2/catch_all.hpp>
 #include <nlohmann/json.hpp>
 #include "llama_cpp_tools/tool_registry.h"
@@ -6,6 +5,9 @@
 #include <thread>
 #include <chrono>
 #include <cctype>
+#include <condition_variable>
+#include <mutex>
+#include <limits>
 
 using json = nlohmann::json;
 using namespace lct;
@@ -123,8 +125,18 @@ TEST_CASE("process_remote_response_and_execute concurrent execution") {
     slow.name = "slow";
     slow.description = "sleep then return";
     slow.parameters = {{"type","object"}, {"properties", {{"v", {{"type","integer"}}}}}, {"required", {"v"}}};
-    slow.handler = [](const json& args){
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    // Both invocations must rendezvous. This proves actual overlap without
+    // assuming a particular CI runner's scheduling speed.
+    std::mutex mutex;
+    std::condition_variable ready;
+    int arrived = 0;
+    slow.handler = [&](const json& args){
+        std::unique_lock<std::mutex> lock(mutex);
+        ++arrived;
+        ready.notify_all();
+        if (!ready.wait_for(lock, std::chrono::seconds(5), [&] { return arrived == 2; })) {
+            throw std::runtime_error("Handlers did not execute concurrently");
+        }
         return json{{"ok", args.at("v").get<int>()}};
     };
     reg.register_tool_spec(slow);
@@ -140,16 +152,13 @@ TEST_CASE("process_remote_response_and_execute concurrent execution") {
         }}}
     };
 
-    auto t1 = std::chrono::steady_clock::now();
-    auto results = reg.process_remote_response_and_execute(api_resp, true); // concurrent
-    auto t2 = std::chrono::steady_clock::now();
-    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t2 - t1).count();
+    auto results = reg.process_remote_response_and_execute(api_resp, true);
 
     REQUIRE(results.size() == 2);
     REQUIRE(results[0].result.at("ok") == 1);
     REQUIRE(results[1].result.at("ok") == 2);
-    // should finish much faster than serial (100ms+)
-    REQUIRE(elapsed_ms < 90);
+    REQUIRE(results[0].error.empty());
+    REQUIRE(results[1].error.empty());
 }
 
 TEST_CASE("process_streaming_response_and_execute processes JSON chunks") {
@@ -188,4 +197,177 @@ TEST_CASE("process_streaming_response_and_execute processes JSON chunks") {
     REQUIRE(got.size() == 1);
     REQUIRE(got[0].tool_name == "upper");
     REQUIRE(got[0].result.at("out") == "HEY");
+}
+
+TEST_CASE("Typed binding infers schema and passes named values in signature order") {
+    ToolRegistry reg;
+    ToolSpec s;
+    s.name = "introduce";
+    s.description = "Introduce someone";
+    s.bind({"name", "age"}, [](const std::string& name, int age) {
+        return json{{"name", name}, {"age", age}};
+    });
+    reg.register_tool_spec(s);
+
+    REQUIRE(reg.invoke("introduce", {{"age", 42}, {"name", "Ada"}}) ==
+            json{{"age", 42}, {"name", "Ada"}});
+    const auto schema = reg.schemas().at(0).at("parameters");
+    REQUIRE(schema == json{
+        {"type", "object"},
+        {"properties", {{"age", {{"type", "integer"}}}, {"name", {{"type", "string"}}}}},
+        {"required", {"name", "age"}}
+    });
+
+    REQUIRE_THROWS_WITH(reg.invoke("introduce", {{"name", "Ada"}}),
+                        "Missing required argument 'age'");
+    REQUIRE_THROWS_WITH(reg.invoke("introduce", json::array()),
+                        "Tool arguments must be a JSON object");
+    REQUIRE_THROWS_WITH(reg.invoke("introduce", {{"age", 42.5}, {"name", "Ada"}}),
+                        "Invalid argument 'age': expected an integer");
+    REQUIRE_THROWS_WITH(reg.invoke("introduce", {{"age", std::numeric_limits<unsigned long long>::max()}, {"name", "Ada"}}),
+                        "Invalid argument 'age': integer out of range");
+    REQUIRE_THROWS_AS(reg.invoke("introduce", {{"age", 42}, {"name", 1}}), std::invalid_argument);
+
+    REQUIRE(reg.invoke_concurrent("introduce", {{"name", "Grace"}, {"age", 35}}) ==
+            json{{"name", "Grace"}, {"age", 35}});
+}
+
+TEST_CASE("Explicit shorthand generates a schema and works with typed or JSON handlers") {
+    ToolRegistry reg;
+    ToolSpec s;
+    s.name = "echo";
+    s.parameters = {{"age", type<int>()}, {"name", type<std::string>()}};
+    s.bind({"age", "name"}, [](int age, std::string name) {
+        return json{{"age", age}, {"name", name}};
+    });
+    reg.register_tool_spec(s);
+    auto parameters = reg.schemas().at(0).at("parameters");
+    REQUIRE(parameters.at("type") == "object");
+    REQUIRE(parameters.at("properties") == s.parameters);
+    REQUIRE(parameters.at("required") == json::array({"age", "name"}));
+    REQUIRE(reg.invoke("echo", {{"name", "Ada"}, {"age", 5}}).at("name") == "Ada");
+
+    ToolSpec raw;
+    raw.name = "raw";
+    raw.parameters = {{"type", type<std::string>()}, {"data", type<json>()}};
+    raw.handler = [](const json& args) { return args.at("data"); };
+    reg.register_tool_spec(raw);
+    const auto schemas = reg.schemas();
+    REQUIRE(schemas.at(1).at("parameters").at("properties").at("type") == type<std::string>());
+    REQUIRE(reg.invoke("raw", {{"type", "any"}, {"data", json::array({1, 2})}}) == json::array({1, 2}));
+}
+
+TEST_CASE("Binding handles containers, JSON, no arguments, and unnamed errors") {
+    ToolRegistry reg;
+    ToolSpec s;
+    s.name = "collections";
+    s.bind({"ids", "weights", "enabled", "anything"}, [](
+        const std::vector<int>& ids, const std::map<std::string, double>& weights,
+        bool enabled, const json& anything) {
+        return json{{"first", ids.at(0)}, {"score", weights.at("x")},
+                    {"enabled", enabled}, {"data", anything}};
+    });
+    reg.register_tool_spec(s);
+    auto params = reg.schemas().at(0).at("parameters").at("properties");
+    REQUIRE(params.at("ids") == json{{"type", "array"}, {"items", {{"type", "integer"}}}});
+    REQUIRE(params.at("weights") == json{{"type", "object"}, {"additionalProperties", {{"type", "number"}}}});
+    REQUIRE(params.at("enabled") == type<bool>());
+    REQUIRE(params.at("anything") == json::object());
+    REQUIRE(reg.invoke("collections", {{"ids", {9, 10}}, {"weights", {{"x", 1.25}}},
+                {"enabled", true}, {"anything", nullptr}}) ==
+            json{{"first", 9}, {"score", 1.25}, {"enabled", true}, {"data", nullptr}});
+
+    ToolSpec no_args;
+    no_args.name = "version";
+    no_args.bind({}, [] { return 2; });
+    reg.register_tool_spec(no_args);
+    REQUIRE(reg.invoke("version", json::object()) == 2);
+    REQUIRE(reg.schemas().at(1).at("parameters") ==
+            json{{"type", "object"}, {"properties", json::object()}, {"required", json::array()}});
+
+    ToolSpec bad;
+    REQUIRE_THROWS_AS(bad.bind({"x"}, [](int, int) { return 0; }), std::invalid_argument);
+    REQUIRE_THROWS_AS(bad.bind({"x", "x"}, [](int, int) { return 0; }), std::invalid_argument);
+    REQUIRE_THROWS_AS(bad.bind({""}, [](int) { return 0; }), std::invalid_argument);
+}
+
+struct Person {
+    std::string name;
+    int age;
+};
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Person, name, age)
+
+template<>
+struct lct::parameter_schema<Person> {
+    static json get() {
+        return {
+            {"type", "object"},
+            {"properties", {{"name", lct::type<std::string>()}, {"age", lct::type<int>()}}},
+            {"required", {"name", "age"}}
+        };
+    }
+};
+
+TEST_CASE("Custom nlohmann conversions can have explicit or specialized schemas") {
+    ToolRegistry reg;
+    ToolSpec s;
+    s.name = "person";
+    s.bind({"person"}, [](const Person& person) { return person; });
+    reg.register_tool_spec(s);
+    REQUIRE(reg.schemas().at(0).at("parameters").at("properties").at("person") == type<Person>());
+    REQUIRE(reg.invoke("person", {{"person", {{"name", "Ada"}, {"age", 42}}}}) ==
+            json{{"name", "Ada"}, {"age", 42}});
+
+    ToolSpec custom;
+    custom.name = "custom";
+    custom.parameters = {{"person", {{"type", "object"}, {"description", "A custom object"}}}};
+    custom.bind({"person"}, [](Person person) { return person.name; });
+    reg.register_tool_spec(custom);
+    REQUIRE(reg.schemas().at(0).at("parameters").at("properties") == custom.parameters);
+    REQUIRE(reg.invoke("custom", {{"person", {{"name", "Ada"}, {"age", 42}}}}) == "Ada");
+}
+
+LCT_TOOL(static_test_tool, R"({"name":"static_test_tool","description":"A static test","parameters":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}})") {
+    return json{{"value", args.at("x")}};
+}
+
+TEST_CASE("Legacy raw parameters and static registrations remain compatible") {
+    ToolSpec s;
+    s.name = "legacy";
+    s.parameters = {
+        {"type", "object"},
+        {"properties", {{"x", {{"type", "integer"}, {"minimum", 1}}}}},
+        {"required", {"x"}},
+        {"additionalProperties", false}
+    };
+    s.handler = [](const json& args) { return args.at("x"); };
+    ToolRegistry reg;
+    reg.register_tool_spec(s);
+    REQUIRE(reg.schemas().at(0).at("parameters") == s.parameters);
+    REQUIRE(reg.invoke("legacy", {{"x", 5}}) == 5);
+    ToolSpec properties_only;
+    properties_only.name = "properties_only";
+    properties_only.parameters = {{"properties", {{"x", {{"type", "integer"}}}}}};
+    properties_only.handler = [](const json& args) { return args; };
+    reg.register_tool_spec(properties_only);
+    REQUIRE(reg.schemas().at(1).at("parameters") == properties_only.parameters);
+    REQUIRE(tool_registry().invoke("static_test_tool", {{"x", 6}}) == json{{"value", 6}});
+}
+
+TEST_CASE("Typed callback is used for remote tool calls and reports invalid arguments") {
+    ToolRegistry reg;
+    ToolSpec s;
+    s.name = "twice";
+    s.bind({"x"}, [](int x) { return x * 2; });
+    reg.register_tool_spec(s);
+    json response = {{"choices", {{{"message", {{"tool_calls", {{
+        {"function", {{"name", "twice"}, {"arguments", R"({"x":3})"}}}
+    }, {
+        {"function", {{"name", "twice"}, {"arguments", R"({"x":"bad"})"}}}
+    }}}}}}}}};
+    auto results = reg.process_remote_response_and_execute(response, true);
+    REQUIRE(results.size() == 2);
+    REQUIRE(results[0].result == 6);
+    REQUIRE(results[0].error.empty());
+    REQUIRE(results[1].error.find("Invalid argument 'x'") != std::string::npos);
 }
