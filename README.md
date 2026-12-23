@@ -64,13 +64,21 @@ s.parameters = {
 
 Integer with a 0 minimum
 ```cpp
-s.parameters = {"age", {{"type", "integer"}, {"minimum", 0}}}
+s.parameters = {
+    {"age", {{"type", "integer"}, {"minimum", 0}}}
+};
+
+s.bind({"age"}, [](int age) {
+    return "Your age is " + std::to_string(age);
+});
 ```
 
 Typed parameters
 
 ```cpp
-s.parameters = {{"age", type<int>()}, {"name", type<std::string>()}};
+s.parameters = {
+    {"age", type<int>()}, {"name", type<std::string>()}    
+};
 ```
 
 
