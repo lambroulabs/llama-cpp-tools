@@ -1,14 +1,13 @@
 #pragma once
 
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <string>
 #include <stdexcept>
-#include "parameters.h"
+#include "binding.h"
 
 namespace lct {
-using ToolHandler = std::function<json(const json&)>;
-
 struct ToolSpec {
     std::string name;
     std::string description;
@@ -17,10 +16,13 @@ struct ToolSpec {
 
     // Names are in callable-parameter order, not JSON object/key order.
     // Explicit parameters override the generated schema when provided.
-    template<class F>
-    ToolSpec& bind(std::initializer_list<std::string> names, F&& fn) {
+    template<class F, class Serializer = JsonSerializer>
+    ToolSpec& bind(std::initializer_list<std::string> names, F&& fn,
+                   Serializer&& serializer = Serializer{}) {
         using Callable = std::decay_t<F>;
-        using Args = typename detail::callable_traits<Callable>::arguments;
+        using Traits = detail::callable_traits<Callable>;
+        using Args = typename Traits::arguments;
+        using Signature = typename Traits::signature;
         constexpr auto count = std::tuple_size_v<Args>;
         constexpr auto indices = std::make_index_sequence<count>{};
         if (names.size() != count) {
@@ -35,11 +37,13 @@ struct ToolSpec {
 
         std::vector<std::string> keys(names);
         auto schema = parameters.is_null() ? detail::infer_schema<Args>(keys, indices) : parameters;
-        ToolHandler wrapped = [callable = std::forward<F>(fn), keys = std::move(keys)]
-                              (const json& args) mutable -> json {
-            return detail::invoke_typed<Args>(callable, args, keys,
-                                             std::make_index_sequence<count>{});
-        };
+        auto callable = std::make_shared<Callable>(std::forward<F>(fn));
+        auto native = std::make_shared<std::function<Signature>>(
+            [callable](auto&&... args) -> decltype(auto) {
+                return std::invoke(*callable, std::forward<decltype(args)>(args)...);
+            });
+        ToolHandler wrapped = detail::make_bound_handler(
+            std::move(native), std::move(keys), std::forward<Serializer>(serializer));
         parameters = std::move(schema);
         handler = std::move(wrapped);
         return *this;
@@ -69,9 +73,38 @@ public:
         return it->second(args);
     }
 
+    // Native invocation never touches the serializer. An exact original
+    // function signature preserves references, move-only values, and results.
+    template<class Signature, class... Actual>
+    decltype(auto) invoke_native(const std::string& name, Actual&&... args) const {
+        auto it = tools_.find(name);
+        if (it == tools_.end()) throw std::runtime_error("Tool not found: " + name);
+        return detail::call_native<Signature>(it->second, std::forward<Actual>(args)...);
+    }
+
+    // Invoke the selected wire policy, including non-JSON input/output types.
+    template<class Serializer = JsonSerializer>
+    typename Serializer::output_type invoke_serialized(
+        const std::string& name, const typename Serializer::input_type& args) const {
+        auto it = tools_.find(name);
+        if (it == tools_.end()) throw std::runtime_error("Tool not found: " + name);
+        return detail::call_serialized<Serializer>(it->second, args);
+    }
+
     json invoke_concurrent(const std::string& name, const json& args) const;
 
-    json tools_for_openai() const { return schemas(); }
+    // Native-only tools and tools with a non-JSON codec cannot be called by
+    // the OpenAI-compatible JSON protocol. Do not advertise those tools.
+    json tools_for_openai() const {
+        json arr = json::array();
+        for (const auto& [name, schema] : schemas_) {
+            auto it = tools_.find(name);
+            if (it == tools_.end()) continue;
+            const auto* binding = it->second.target<detail::BoundHandler>();
+            if (!binding || binding->model_callable) arr.push_back(schema);
+        }
+        return arr;
+    }
 
     std::string tools_for_openai_string() const { return tools_for_openai().dump(); }
 

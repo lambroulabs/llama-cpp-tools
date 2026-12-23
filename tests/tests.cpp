@@ -371,3 +371,151 @@ TEST_CASE("Typed callback is used for remote tool calls and reports invalid argu
     REQUIRE(results[0].error.empty());
     REQUIRE(results[1].error.find("Invalid argument 'x'") != std::string::npos);
 }
+
+TEST_CASE("Default serialization accepts ordinary return values and void") {
+    ToolRegistry reg;
+    ToolSpec s;
+    s.name = "introduce";
+    s.bind({"name", "age"}, [](std::string name, int age) {
+        return "Name: " + name + " Age: " + std::to_string(age);
+    });
+    reg.register_tool_spec(s);
+    const json args = {{"name", "Ada"}, {"age", 42}};
+    REQUIRE(reg.invoke("introduce", args) == "Name: Ada Age: 42");
+    REQUIRE(reg.invoke_serialized("introduce", args) == "Name: Ada Age: 42");
+    REQUIRE(reg.invoke_native<std::string(std::string, int)>("introduce", "Ada", 42)
+            == "Name: Ada Age: 42");
+    REQUIRE_THROWS_WITH(reg.invoke_native<int(std::string, int)>("introduce", "Ada", 42),
+                        "Native tool signature does not match the bound function");
+
+    int actions = 0;
+    ToolSpec action;
+    action.name = "action";
+    action.bind({}, [&] { ++actions; });
+    reg.register_tool_spec(action);
+    REQUIRE(reg.invoke("action", json::object()).is_null());
+    reg.invoke_native<void()>("action");
+    REQUIRE(actions == 2);
+}
+
+namespace {
+// Not copyable or movable and deliberately has no JSON serializer.
+struct LiveSession {
+    std::mutex lock;
+    int count = 0;
+};
+
+// A genuinely different wire representation, not an alternate JSON converter.
+struct ByteSerializer {
+    using input_type = std::vector<unsigned char>;
+    using output_type = std::vector<unsigned char>;
+    void validate(const input_type& input) const {
+        if (input.size() != 2) throw std::invalid_argument("expected two bytes");
+    }
+    template<class T, std::enable_if_t<std::is_same_v<T, int>, int> = 0>
+    T decode(const input_type& input, const std::string& name) const {
+        return input.at(name == "a" ? 0 : 1);
+    }
+    output_type encode(int value) const {
+        return {static_cast<unsigned char>(value >> 8), static_cast<unsigned char>(value & 255)};
+    }
+};
+
+// Resolve a model-supplied handle to an existing in-process C++ object using
+// the same JSON transport. The return type of the decoder preserves references.
+struct SessionSerializer : JsonSerializer {
+    LiveSession& session;
+    explicit SessionSerializer(LiveSession& value) : session(value) {}
+
+    template<class T>
+    decltype(auto) decode(const json& input, const std::string& name) const {
+        if constexpr (std::is_same_v<T, LiveSession&>) {
+            if (input.at(name) != "session-1") throw std::invalid_argument("unknown session");
+            return (session);
+        } else {
+            return JsonSerializer::decode<T>(input, name);
+        }
+    }
+};
+} // namespace
+
+TEST_CASE("Native tools can receive non-serializable live objects and return references") {
+    ToolRegistry reg;
+    ToolSpec s;
+    s.name = "native_session";
+    s.bind({"session", "delta"}, [](LiveSession& session, int delta) -> LiveSession& {
+        std::lock_guard<std::mutex> guard(session.lock);
+        session.count += delta;
+        return session;
+    });
+    reg.register_tool_spec(s);
+    LiveSession session;
+    auto& result = reg.invoke_native<LiveSession&(LiveSession&, int)>("native_session", session, 3);
+    REQUIRE(&result == &session);
+    REQUIRE(session.count == 3);
+    REQUIRE(reg.schemas().size() == 1);
+    REQUIRE(reg.tools_for_openai().empty());
+    REQUIRE_THROWS_WITH(reg.invoke("native_session", {{"session", "session-1"}, {"delta", 1}}),
+        "Tool has arguments unsupported by its serializer; use invoke_native or a custom serializer");
+    REQUIRE(session.count == 3);
+
+    ToolSpec move_only;
+    move_only.name = "move_only";
+    move_only.bind({}, [value = std::make_unique<int>(7)]() mutable {
+        return std::move(value);
+    });
+    reg.register_tool_spec(move_only);
+    REQUIRE(reg.tools_for_openai().empty());
+    REQUIRE_THROWS_WITH(reg.invoke("move_only", json::object()),
+        "Tool return type is unsupported by its serializer; use invoke_native or a custom serializer");
+    auto ptr = reg.invoke_native<std::unique_ptr<int>()>("move_only");
+    REQUIRE(ptr);
+    REQUIRE(*ptr == 7);
+
+    ToolSpec move_input;
+    move_input.name = "consume";
+    move_input.bind({"value"}, [](std::unique_ptr<int> value) { return *value; });
+    reg.register_tool_spec(move_input);
+    auto data = std::make_unique<int>(8);
+    REQUIRE(reg.invoke_native<int(std::unique_ptr<int>)>("consume", std::move(data)) == 8);
+    REQUIRE_FALSE(data);
+}
+
+TEST_CASE("Alternative serializer can use a non-JSON wire representation") {
+    ToolRegistry reg;
+    ToolSpec s;
+    s.name = "byte_add";
+    s.bind({"a", "b"}, [](int a, int b) { return a + b; }, ByteSerializer{});
+    reg.register_tool_spec(s);
+    REQUIRE(reg.invoke_serialized<ByteSerializer>("byte_add", {200, 100}) ==
+            ByteSerializer::output_type{1, 44});
+    REQUIRE(reg.invoke_native<int(int, int)>("byte_add", 200, 100) == 300);
+    REQUIRE_THROWS_AS(reg.invoke_serialized<ByteSerializer>("byte_add", {1}), std::invalid_argument);
+    REQUIRE_THROWS_WITH(reg.invoke_serialized<JsonSerializer>("byte_add", {{"a", 1}, {"b", 2}}),
+                        "Serializer does not match the tool binding");
+    REQUIRE_THROWS_WITH(reg.invoke("byte_add", {{"a", 1}, {"b", 2}}),
+                        "Tool uses a non-JSON serializer; use invoke_serialized or invoke_native");
+    REQUIRE(reg.tools_for_openai().empty());
+}
+
+TEST_CASE("A JSON serializer can resolve model-supplied handles to live objects") {
+    LiveSession session;
+    ToolRegistry reg;
+    ToolSpec s;
+    s.name = "increment_session";
+    s.parameters = {{"session", type<std::string>()}, {"delta", type<int>()}};
+    s.bind({"session", "delta"}, [](LiveSession& live, int delta) {
+        std::lock_guard<std::mutex> guard(live.lock);
+        return live.count += delta;
+    }, SessionSerializer{session});
+    reg.register_tool_spec(s);
+    REQUIRE(reg.tools_for_openai().size() == 1);
+    REQUIRE(reg.tools_for_openai().at(0).at("parameters").at("properties") == s.parameters);
+    REQUIRE(reg.invoke("increment_session", {{"session", "session-1"}, {"delta", 3}}) == 3);
+    REQUIRE(reg.invoke_serialized<SessionSerializer>("increment_session",
+            {{"session", "session-1"}, {"delta", 2}}) == 5);
+    REQUIRE(reg.invoke_native<int(LiveSession&, int)>("increment_session", session, 4) == 9);
+    REQUIRE(session.count == 9);
+    REQUIRE_THROWS_AS(reg.invoke("increment_session", {{"session", "wrong"}, {"delta", 1}}),
+                      std::invalid_argument);
+}

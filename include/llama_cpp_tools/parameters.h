@@ -1,15 +1,10 @@
 #pragma once
 
 #include <array>
-#include <cstdint>
 #include <deque>
-#include <functional>
-#include <initializer_list>
-#include <limits>
 #include <list>
 #include <map>
 #include <set>
-#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -135,77 +130,12 @@ inline json normalize_parameters(const json& parameters) {
     return schema;
 }
 
-template<class T>
-T read_argument(const json& args, const std::string& name) {
-    if (!args.contains(name)) {
-        throw std::invalid_argument("Missing required argument '" + name + "'");
-    }
-
-    try {
-        const auto& value = args.at(name);
-        // nlohmann::json permits numeric narrowing. Reject obvious scalar
-        // integer mismatches instead of silently truncating or wrapping them.
-        if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
-            if (!value.is_number_integer()) {
-                throw std::invalid_argument("expected an integer");
-            }
-            if (value.is_number_unsigned()) {
-                if (value.get<std::uintmax_t>() >
-                    static_cast<std::uintmax_t>(std::numeric_limits<T>::max())) {
-                    throw std::out_of_range("integer out of range");
-                }
-            } else {
-                const auto n = value.get<std::intmax_t>();
-                if constexpr (std::is_unsigned_v<T>) {
-                    if (n < 0 || static_cast<std::uintmax_t>(n) >
-                        static_cast<std::uintmax_t>(std::numeric_limits<T>::max())) {
-                        throw std::out_of_range("integer out of range");
-                    }
-                } else if (n < std::numeric_limits<T>::lowest() ||
-                           n > std::numeric_limits<T>::max()) {
-                    throw std::out_of_range("integer out of range");
-                }
-            }
-        } else if constexpr (std::is_floating_point_v<T>) {
-            if (!value.is_number()) throw std::invalid_argument("expected a number");
-        }
-        return value.template get<T>();
-    } catch (const std::exception& e) {
-        throw std::invalid_argument("Invalid argument '" + name + "': " + e.what());
-    }
-}
-
-// Infer the signature of a non-generic callable (including function pointers).
-template<class F> struct callable_traits : callable_traits<decltype(&F::operator())> {};
-template<class R, class... A>
-struct callable_traits<R(A...)> { using arguments = std::tuple<std::decay_t<A>...>; };
-template<class R, class... A>
-struct callable_traits<R(*)(A...)> : callable_traits<R(A...)> {};
-template<class R, class... A>
-struct callable_traits<R(*)(A...) noexcept> : callable_traits<R(A...)> {};
-template<class C, class R, class... A>
-struct callable_traits<R(C::*)(A...)> : callable_traits<R(A...)> {};
-template<class C, class R, class... A>
-struct callable_traits<R(C::*)(A...) const> : callable_traits<R(A...)> {};
-template<class C, class R, class... A>
-struct callable_traits<R(C::*)(A...) noexcept> : callable_traits<R(A...)> {};
-template<class C, class R, class... A>
-struct callable_traits<R(C::*)(A...) const noexcept> : callable_traits<R(A...)> {};
-
 template<class Tuple, std::size_t... I>
 json infer_schema(const std::vector<std::string>& names, std::index_sequence<I...>) {
     auto schema = object_schema();
     ((schema["properties"][names[I]] = type<std::tuple_element_t<I, Tuple>>(),
       schema["required"].push_back(names[I])), ...);
     return schema;
-}
-
-template<class Tuple, class F, std::size_t... I>
-json invoke_typed(F& fn, const json& args, const std::vector<std::string>& names,
-                  std::index_sequence<I...>) {
-    if (!args.is_object()) throw std::invalid_argument("Tool arguments must be a JSON object");
-    Tuple decoded{read_argument<std::tuple_element_t<I, Tuple>>(args, names[I])...};
-    return json(std::apply(fn, std::move(decoded)));
 }
 
 } // namespace detail
