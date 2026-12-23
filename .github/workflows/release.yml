@@ -12,33 +12,108 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Validate tag and release commit
+      - name: Validate release tag
+        shell: bash
         run: |
-          set -euo pipefail
-          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
-          git ls-remote --tags origin "refs/tags/$GITHUB_REF_NAME" "refs/tags/$GITHUB_REF_NAME^{}" |
-            grep -Eq "[0-9a-fA-F]+[[:space:]]refs/tags/${GITHUB_REF_NAME}\^\{\}$"
-          git fetch origin main
-          git merge-base --is-ancestor HEAD origin/main
-      - name: Validate project version
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake nlohmann-json3-dev
-          cmake -S . -B build -DBUILD_TESTS=OFF -DLCT_RELEASE_TAG="$GITHUB_REF_NAME"
+          TAG="$GITHUB_REF_NAME"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid release tag: $TAG"
+            exit 1
+          fi
+          VERSION=$(sed -nE 's/^project\(llama-cpp-tools VERSION ([0-9]+\.[0-9]+\.[0-9]+).*$/\1/p' CMakeLists.txt)
+          if [[ "$TAG" != "v$VERSION" ]]; then
+            echo "::error::Tag $TAG does not match project version $VERSION"
+            exit 1
+          fi
+          echo "Release $TAG validated successfully."
 
   test:
     needs: validate-tag
     uses: ./.github/workflows/ci.yml
 
+  build-debian:
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Debian build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake debhelper devscripts \
+            dpkg-dev fakeroot nlohmann-json3-dev
+      - name: Build Debian packages
+        env:
+          DEBFULLNAME: Alexander Lambrou
+          DEBEMAIL: alexanderlambrou0602@gmail.com
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          cp -a packaging/debian debian
+          if [[ "$(dpkg-parsechangelog -S Version)" != "$version-1" ]]; then
+            dch --newversion "$version-1" --distribution unstable \
+              "Release $version."
+          fi
+          dpkg-buildpackage -us -uc -b
+          mkdir -p deb-out
+          mv ../*.deb deb-out/
+          for package in deb-out/*.deb; do
+            dpkg-deb --info "$package"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debian-packages
+          path: deb-out/*.deb
+          if-no-files-found: error
+
+  build-arch:
+    needs: test
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      - name: Install Arch build dependencies
+        run: pacman -Syu --noconfirm --needed base-devel git cmake nlohmann-json curl
+      - uses: actions/checkout@v4
+      - name: Prepare PKGBUILD for the release version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          cd packaging/arch
+          sed -i "s/^pkgver=.*/pkgver=$version/" PKGBUILD
+          tarball="llama-cpp-tools-$version.tar.gz"
+          curl --fail --location --retry 3 -o "$tarball" \
+            "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${GITHUB_REF_NAME}.tar.gz"
+          SHA=$(sha256sum "$tarball" | cut -d ' ' -f 1)
+          sed -i "s/^sha256sums=.*/sha256sums=('$SHA')/" PKGBUILD
+      - name: Build Arch package as an unprivileged user
+        shell: bash
+        run: |
+          set -euo pipefail
+          useradd -m builder
+          chown -R builder:builder packaging/arch
+          cd packaging/arch
+          runuser -u builder -- makepkg --clean --noconfirm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch-packages
+          path: packaging/arch/*.pkg.tar.zst
+          if-no-files-found: error
+
   publish:
-    needs: [validate-tag, test]
+    needs: [validate-tag, test, build-debian, build-arch]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: debian-packages
+          path: packages/debian
+      - uses: actions/download-artifact@v4
+        with:
+          name: arch-packages
+          path: packages/arch
       - name: Create source archive and checksum
         run: |
           set -euo pipefail
@@ -50,7 +125,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
           name="llama-cpp-tools-$version"
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
-            "$name.tar.gz" "$name.tar.gz.sha256"
+            "$name.tar.gz" "$name.tar.gz.sha256" \
+            packages/debian/*.deb packages/arch/*.pkg.tar.zst

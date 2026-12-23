@@ -1,5 +1,1 @@
-# debian/install
-usr/lib/libllama_cpp_tools.so*
-usr/include/llama_cpp_tools/*
-usr/lib/cmake/llama-cpp-tools/*
-usr/lib/pkgconfig/llama-cpp-tools.pc
+usr/lib/*/libllama_cpp_tools.so.*

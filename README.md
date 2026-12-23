@@ -330,4 +330,4 @@ c++ -std=c++17 main.cpp $(pkg-config --cflags --libs llama-cpp-tools)
 
 ## Versioning and releases
 
-See [RELEASING.md](RELEASING.md) for version policy, release gates and the steps for publishing a new source release. Distro package recipes are intentionally unchanged.
+See [RELEASING.md](RELEASING.md) for version policy, release gates and the steps for publishing a new source release. Releases include Debian and Arch binary packages as well as the source archive.
