@@ -18,7 +18,8 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
-          test "$(git cat-file -t "refs/tags/$GITHUB_REF_NAME")" = tag
+          git ls-remote --tags origin "refs/tags/$GITHUB_REF_NAME" "refs/tags/$GITHUB_REF_NAME^{}" |
+            grep -Eq "[0-9a-fA-F]+[[:space:]]refs/tags/${GITHUB_REF_NAME}\^\{\}$"
           git fetch origin main
           git merge-base --is-ancestor HEAD origin/main
       - name: Validate project version
